@@ -58,6 +58,7 @@
     <string name="fld_portal_user">portal 账号</string>
     <string name="fld_portal_pass">portal 密码</string>
     <string name="oauth_loading">正在通过支付宝登录…</string>
+    <string name="err_alipay_account_match">支付宝授权成功，但门禁服务器未能匹配账号。同一手机号不代表服务器已识别账号关联。请先使用手机号和密码登录；若以前能通过支付宝登录，请联系学校或服务方核查账号关联。服务器返回：%1$s</string>
     <string name="oauth_or">— 或 —</string>
     <string name="sd_bler">设备: %1$s
 地址: %2$s

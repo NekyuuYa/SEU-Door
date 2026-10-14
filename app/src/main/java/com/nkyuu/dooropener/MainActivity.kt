@@ -889,14 +889,24 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     configDialog?.dismiss()
                 }
             } catch (e: Exception) {
-                DoorOfflineLog.append("AUTH", "Alipay login failed ${e.javaClass.simpleName}: ${e.message}")
+                val serverMessage = (e as? DoorApiException)?.serverMessage
+                DoorOfflineLog.append("AUTH", "Alipay login failed ${e.javaClass.simpleName} server=${serverMessage.orEmpty()}")
                 runOnUiThread {
                     if (configDialog?.isShowing != true) {
                         showConfigDialog()
                     }
                     configViews?.let {
-                        it.errorMessage.text = e.resolveMessage(this)
+                        it.errorMessage.text = alipayAccountMatchMessage(serverMessage)?.resolve(this)
+                            ?: e.resolveMessage(this)
                         it.errorMessage.visibility = View.VISIBLE
+                        val errorView = it.errorMessage
+                        errorView.post {
+                            if (configDialog?.isShowing == true) {
+                                errorView.requestRectangleOnScreen(
+                                    android.graphics.Rect(0, 0, errorView.width, errorView.height), true
+                                )
+                            }
+                        }
                     }
                 }
             } finally {

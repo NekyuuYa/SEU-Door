@@ -51,6 +51,7 @@
     <string name="err_unk">Unknown error</string>
     <string name="fld_captcha">Captcha</string>
     <string name="oauth_loading">Signing in with Alipay…</string>
+    <string name="err_alipay_account_match">Alipay authorization succeeded, but the door service could not match your account. The same phone number does not guarantee an account link. Try signing in with your phone number and password. If Alipay login worked before, ask the school or service provider to check the account link. Server code: %1$s</string>
     <string name="oauth_or">— or —</string>
     <string name="fld_phn">Phone number</string>
     <string name="fld_pwd">Password</string>
