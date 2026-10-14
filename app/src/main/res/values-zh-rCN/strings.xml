@@ -16,6 +16,9 @@
     <string name="reset_invalid_phone">请输入有效的 11 位手机号。</string>
     <string name="reset_invalid_code">请输入短信验证码（4–8 位数字）。</string>
     <string name="reset_invalid_password">新密码必须是六位数字。</string>
+    <string name="reset_repeated_password">密码不能是六位相同数字（如 555555），请更换密码。</string>
+    <string name="reset_consecutive_password">密码不能是六位连续递增或递减数字（如 123456、654321），请更换密码。</string>
+    <string name="reset_pattern_password">密码强度过低，不能重复两位或三位数字组合（如 121212、123123），请更换密码。</string>
     <string name="reset_password_mismatch">两次输入的密码不一致。</string>
     <string name="act_rfs">刷新凭证</string>
     <string name="act_set">配置</string>

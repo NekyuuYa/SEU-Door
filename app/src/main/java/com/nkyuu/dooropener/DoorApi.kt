@@ -30,15 +30,13 @@ class DoorApi(private val authServerUrl: String = DEFAULT_AUTH_SERVER_URL) {
         require(PasswordResetRules.validate(phone, code, newPassword, newPassword) == null) {
             "Invalid password reset input"
         }
-        val params = signParams(
+        // Match the official SMS recovery flow; oauth/pwd_reset is a different,
+        // authenticated identity-verification flow. Never log the query string.
+        authGet(
+            path = "/webapi/users/resetpwd",
             params = mutableMapOf("phone" to phone, "code" to code, "newpwd" to newPassword),
-            secret = AUTH_SIGN_SECRET,
-            nonceLength = AUTH_NONCE_LENGTH,
-            projectId = null,
-            appId = null
+            nonceLength = AUTH_NONCE_LENGTH
         )
-        // Keep the new password in the POST body rather than the URL.
-        performPost(normalizeServerUrl(authServerUrl), "/webapi/oauth/pwd_reset", params)
     }
 
     fun syncCredential(phone: String, password: String, code: String? = null): DoorCredentialSnapshot {

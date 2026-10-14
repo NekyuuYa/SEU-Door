@@ -16,6 +16,9 @@
     <string name="reset_invalid_phone">Enter a valid 11-digit mobile number.</string>
     <string name="reset_invalid_code">Enter the SMS verification code (4–8 digits).</string>
     <string name="reset_invalid_password">The new password must contain exactly six digits.</string>
+    <string name="reset_repeated_password">Choose a different password: all six digits cannot be identical (for example, 555555).</string>
+    <string name="reset_consecutive_password">Choose a different password: six consecutive ascending or descending digits are not allowed (for example, 123456 or 654321).</string>
+    <string name="reset_pattern_password">Choose a different password: repeating two- or three-digit groups are too weak (for example, 121212 or 123123).</string>
     <string name="reset_password_mismatch">The two passwords do not match.</string>
     <string name="act_rfs">Refresh credential</string>
     <string name="act_set">Settings</string>

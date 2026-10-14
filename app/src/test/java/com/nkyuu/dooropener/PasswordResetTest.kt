@@ -33,6 +33,25 @@ class PasswordResetTest {
         assertEquals(0L, cooldown.remainingSeconds("13900139000", 2000L))
     }
 
+    @Test fun rejectsServerConfirmedWeakPasswordPatterns() {
+        for (digit in '0'..'9') {
+            val password = digit.toString().repeat(6)
+            assertEquals(password, "RepeatedPassword", validate("13800138000", "123456", password, password))
+        }
+        for (start in 0..4) {
+            val password = (start..start + 5).joinToString("")
+            assertEquals(password, "ConsecutivePassword", validate("13800138000", "123456", password, password))
+            assertEquals(password.reversed(), "ConsecutivePassword", validate("13800138000", "123456", password.reversed(), password.reversed()))
+        }
+        for (password in listOf("121212", "010101", "909090", "575757", "123123", "024024", "358358", "987987", "122122")) {
+            assertEquals(password, "PatternPassword", validate("13800138000", "123456", password, password))
+        }
+        // Do not invent additional server restrictions for unverified patterns.
+        for (password in listOf("024680", "112233", "789012", "890123", "098765", "111222", "123321", "112211", "123124", "121213")) {
+            assertNull(password, validate("13800138000", "123456", password, password))
+        }
+    }
+
     @Test fun smsRequestUsesTheDocumentedEndpointAndSignature() {
         withServer("{\"result\":true,\"data\":{}}") { api, request ->
             api.sendPasswordResetCode("13800138000")
@@ -45,13 +64,12 @@ class PasswordResetTest {
         }
     }
 
-    @Test fun resetSubmitsCodeAndNewPasswordInPostBody() {
+    @Test fun resetUsesTheOfficialSmsRecoveryEndpoint() {
         withServer("{\"result\":true,\"data\":{}}") { api, request ->
             api.resetPassword("13800138000", "123456", "024680")
             val captured = request.get(3, TimeUnit.SECONDS)
-            assertEquals("POST", captured.method)
-            assertEquals("/webapi/oauth/pwd_reset", captured.path)
-            assertEquals("", captured.query)
+            assertEquals("GET", captured.method)
+            assertEquals("/webapi/users/resetpwd", captured.path)
             assertEquals("13800138000", captured.params["phone"])
             assertEquals("123456", captured.params["code"])
             assertEquals("024680", captured.params["newpwd"])
@@ -67,7 +85,7 @@ class PasswordResetTest {
             } catch (exception: DoorApiException) {
                 assertEquals("SMS code expired", exception.serverMessage)
             }
-            assertEquals("POST", request.get(3, TimeUnit.SECONDS).method)
+            assertEquals("GET", request.get(3, TimeUnit.SECONDS).method)
         }
     }
 
@@ -76,12 +94,28 @@ class PasswordResetTest {
             for (operation in listOf<() -> Unit>(
                 { api.sendPasswordResetCode("123") },
                 { api.resetPassword("13800138000", "", "024680") },
-                { api.resetPassword("13800138000", "123456", "12345") }
+                { api.resetPassword("13800138000", "123456", "12345") },
+                { api.resetPassword("13800138000", "123456", "555555") },
+                { api.resetPassword("13800138000", "123456", "123456") }
             )) {
                 try { operation(); fail("Invalid input must be rejected") }
                 catch (_: IllegalArgumentException) { }
             }
             assertFalse(request.isDone)
+        }
+    }
+
+    @Test fun preservesOtherServerPasswordRulesAsVisibleErrorText() {
+        val message = "新密码不符合安全规则，请更换密码"
+        for (field in listOf("err_msg", "msg", "message")) {
+            withServer("{\"result\":false,\"$field\":\"$message\"}") { api, _ ->
+                try {
+                    api.resetPassword("13800138000", "123456", "024680")
+                    fail("Password rejection must not become success")
+                } catch (exception: DoorApiException) {
+                    assertEquals(message, exception.serverMessage)
+                }
+            }
         }
     }
 

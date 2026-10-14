@@ -20,6 +20,8 @@ class PasswordResetSession(
         private set
     var error: Exception? = null
         private set
+    var validationIssue: PasswordResetIssue? = null
+        private set
     var completedPhone = ""
         private set
     var completedPassword = ""
@@ -30,9 +32,17 @@ class PasswordResetSession(
     fun attach(listener: () -> Unit) { observer = listener; listener() }
     fun detach(listener: () -> Unit) { if (observer === listener) observer = null }
 
+    fun reportValidationIssue(issue: PasswordResetIssue) {
+        if (state != PasswordResetState.Idle) return
+        validationIssue = issue
+        error = null
+        observer?.invoke()
+    }
+
     fun send(number: String) {
         if (state != PasswordResetState.Idle) return
         state = PasswordResetState.Sending
+        validationIssue = null
         error = null
         observer?.invoke()
         worker.execute {
@@ -50,6 +60,7 @@ class PasswordResetSession(
     fun submit(number: String, smsCode: String, newPassword: String) {
         if (state != PasswordResetState.Idle) return
         state = PasswordResetState.Resetting
+        validationIssue = null
         error = null
         observer?.invoke()
         worker.execute {

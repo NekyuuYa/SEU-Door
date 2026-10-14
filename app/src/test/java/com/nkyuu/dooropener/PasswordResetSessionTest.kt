@@ -5,6 +5,40 @@ import org.junit.Test
 import java.util.concurrent.Executor
 
 class PasswordResetSessionTest {
+    @Test fun validationNoticeSurvivesUiReattachmentWithoutSubmitting() {
+        val direct = Executor { it.run() }
+        var resets = 0
+        val session = PasswordResetSession(direct, direct, {}, { _, _, _ -> resets++ }, {})
+        session.password = "555555"
+        session.confirmation = "555555"
+        session.reportValidationIssue(PasswordResetIssue.RepeatedPassword)
+        var visibleIssue: PasswordResetIssue? = null
+        session.attach { visibleIssue = session.validationIssue }
+        assertEquals(PasswordResetIssue.RepeatedPassword, visibleIssue)
+        assertEquals("555555", session.password)
+        assertEquals("555555", session.confirmation)
+        assertEquals(0, resets)
+    }
+
+    @Test fun failedResetKeepsInputsAndReportsFailureWhenUiReturns() {
+        val direct = Executor { it.run() }
+        val rejection = IllegalStateException("密码不符合安全规则")
+        val session = PasswordResetSession(direct, direct, {}, { _, _, _ -> throw rejection }, {})
+        session.phone = "13800138000"
+        session.code = "123456"
+        session.password = "024680"
+        session.confirmation = "024680"
+        session.submit(session.phone, session.code, session.password)
+        var visibleError: Exception? = null
+        session.attach { visibleError = session.error }
+        assertSame(rejection, visibleError)
+        assertEquals(PasswordResetState.Idle, session.state)
+        assertEquals("123456", session.code)
+        assertEquals("024680", session.password)
+        assertEquals("024680", session.confirmation)
+        assertEquals("", session.completedPassword)
+    }
+
     private class QueueExecutor : Executor {
         val tasks = ArrayDeque<Runnable>()
         override fun execute(command: Runnable) { tasks.addLast(command) }

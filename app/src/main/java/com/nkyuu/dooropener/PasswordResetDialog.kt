@@ -3,6 +3,7 @@ package com.nkyuu.dooropener
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -119,8 +120,25 @@ class PasswordResetDialog(
         dialog.setCancelable(!loading)
         dialog.setCanceledOnTouchOutside(!loading)
         updateSendButton()
-        error.visibility = if (session.error == null) View.GONE else View.VISIBLE
-        session.error?.let { error.text = it.resolveMessage(activity) }
+        password.error = null
+        val issue = session.validationIssue
+        val message = issue?.let { activity.getString(issueMessage(it)) }
+            ?: session.error?.resolveMessage(activity)
+        error.visibility = if (message == null) View.GONE else View.VISIBLE
+        if (message != null) {
+            error.text = message
+            if (issue in listOf(PasswordResetIssue.RepeatedPassword, PasswordResetIssue.ConsecutivePassword, PasswordResetIssue.PatternPassword)) {
+                password.error = message
+                password.requestFocus()
+            }
+            // This label is below the input fields and can otherwise remain
+            // outside the visible area while the keyboard is open.
+            error.post {
+                if (!closed && error.visibility == View.VISIBLE) {
+                    error.requestRectangleOnScreen(Rect(0, 0, error.width, error.height), true)
+                }
+            }
+        }
         if (session.codeSentNotice) {
             session.codeSentNotice = false
             code.requestFocus()
@@ -128,14 +146,18 @@ class PasswordResetDialog(
         }
     }
 
-    private fun showIssue(issue: PasswordResetIssue) {
-        error.setText(when (issue) {
+    private fun issueMessage(issue: PasswordResetIssue): Int = when (issue) {
             PasswordResetIssue.Phone -> R.string.reset_invalid_phone
             PasswordResetIssue.Code -> R.string.reset_invalid_code
             PasswordResetIssue.Password -> R.string.reset_invalid_password
+            PasswordResetIssue.RepeatedPassword -> R.string.reset_repeated_password
+            PasswordResetIssue.ConsecutivePassword -> R.string.reset_consecutive_password
+            PasswordResetIssue.PatternPassword -> R.string.reset_pattern_password
             PasswordResetIssue.Confirmation -> R.string.reset_password_mismatch
-        })
-        error.visibility = View.VISIBLE
+        }
+
+    private fun showIssue(issue: PasswordResetIssue) {
+        session.reportValidationIssue(issue)
     }
 
     private fun sendCode() {
