@@ -102,7 +102,7 @@ object DoorAlipayAuth {
                 }
 
                 override fun payEnd(isOk: Boolean, result: String?) {
-                    Log.d(TAG, "cb.payEnd isOk=$isOk result=$result")
+                    Log.d(TAG, "cb.payEnd isOk=$isOk hasResult=${!result.isNullOrBlank()}")
                 }
 
                 override fun isHideLoadingScreen(): Boolean {
@@ -140,7 +140,7 @@ object DoorAlipayAuth {
                 } else {
                     alixPay.Pay(authInfo)
                 }
-                Log.d(TAG, "pay returned: $raw")
+                Log.d(TAG, "pay returned status=${raw?.let { extractBraceValue(it, "resultStatus") }}")
                 return parseAuthCode(raw)
             } catch (e: DoorApiException) {
                 throw e
@@ -164,7 +164,7 @@ object DoorAlipayAuth {
         val now = System.currentTimeMillis()
         val appName = authInfoField(authInfo, "app_name") ?: "mc"
         val token = authInfoField(authInfo, "target_id").orEmpty()
-        android.util.Log.d(TAG, "traceMap app_name=$appName token=$token")
+        android.util.Log.d(TAG, "traceMap app_name=$appName hasToken=${token.isNotBlank()}")
         return hashMapOf(
             "sdk_ver" to SDK_VER,
             "app_name" to appName,

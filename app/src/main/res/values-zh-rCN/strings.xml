@@ -1,5 +1,25 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
+    <string name="reset_forgot_password">忘记密码？</string>
+    <string name="reset_title">重置密码</string>
+    <string name="reset_hint">通过短信验证账号，然后设置新的六位数字密码。</string>
+    <string name="reset_sms_code">短信验证码</string>
+    <string name="reset_new_password">新密码（六位数字）</string>
+    <string name="reset_confirm_password">确认新密码</string>
+    <string name="reset_send_code">发送验证码</string>
+    <string name="reset_resend_seconds">%1$d 秒后重发</string>
+    <string name="reset_sending">正在发送…</string>
+    <string name="reset_submit">重置密码</string>
+    <string name="reset_submitting">正在重置…</string>
+    <string name="reset_code_sent">短信验证码已发送</string>
+    <string name="reset_success">密码已重置，请点击“同步门禁凭证”使用新密码登录。</string>
+    <string name="reset_invalid_phone">请输入有效的 11 位手机号。</string>
+    <string name="reset_invalid_code">请输入短信验证码（4–8 位数字）。</string>
+    <string name="reset_invalid_password">新密码必须是六位数字。</string>
+    <string name="reset_repeated_password">密码不能是六位相同数字（如 555555），请更换密码。</string>
+    <string name="reset_consecutive_password">密码不能是六位连续递增或递减数字（如 123456、654321），请更换密码。</string>
+    <string name="reset_pattern_password">密码强度过低，不能重复两位或三位数字组合（如 121212、123123），请更换密码。</string>
+    <string name="reset_password_mismatch">两次输入的密码不一致。</string>
     <string name="act_rfs">刷新凭证</string>
     <string name="act_set">配置</string>
     <string name="app_name">SEU Door</string>
@@ -38,6 +58,7 @@
     <string name="fld_portal_user">portal 账号</string>
     <string name="fld_portal_pass">portal 密码</string>
     <string name="oauth_loading">正在通过支付宝登录…</string>
+    <string name="err_alipay_account_match">支付宝授权成功，但门禁服务器未能匹配账号。同一手机号不代表服务器已识别账号关联。请先使用手机号和密码登录；若以前能通过支付宝登录，请联系学校或服务方核查账号关联。服务器返回：%1$s</string>
     <string name="oauth_or">— 或 —</string>
     <string name="sd_bler">设备: %1$s
 地址: %2$s
