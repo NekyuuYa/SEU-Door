@@ -273,9 +273,15 @@ object DoorBle {
         if (targetAddress.isBlank() && targetName == null) {
             throw DoorBleException("缺少 BLE MAC 和 device_id，无法扫描门锁")
         }
+        val scanPolicy = BleScanPolicy(
+            configuredDeviceId = snapshot.deviceId,
+            targetAddress = targetAddress,
+            targetName = targetName
+        )
 
         val found = AtomicReference<DiscoveredDoorDevice?>()
         val fallback = AtomicReference<DiscoveredDoorDevice?>()
+        val scanFailureCode = AtomicReference<Int?>()
         val candidates = mutableListOf<DiscoveredDoorDevice>()
         val latch = CountDownLatch(1)
         val callback = object : ScanCallback() {
@@ -290,14 +296,6 @@ object DoorBle {
                 val normalizedAddress = device.address.orEmpty().normalizeBleAddress()
                 val hasTargetService = parsedRecord.hasService(SERVICE_UUID) ||
                     result.scanRecord?.serviceUuids?.any { parcelUuid -> parcelUuid.uuid == SERVICE_UUID } == true
-                val addressMatches = targetAddress.isNotBlank() && normalizedAddress == targetAddress
-                val nameMatches = targetName != null &&
-                    (
-                        normalizedName == targetName ||
-                            normalizedName.startsWith("$targetName-") ||
-                            normalizedName.contains(targetName)
-                        )
-                val deviceIdMatches = snapshot.deviceId > 0 && advertisedDeviceId == snapshot.deviceId
                 val candidate = DiscoveredDoorDevice(
                     device = device,
                     address = device.address.orEmpty(),
@@ -311,7 +309,7 @@ object DoorBle {
                         candidates.add(candidate)
                     }
                 }
-                if (addressMatches || nameMatches || deviceIdMatches) {
+                if (scanPolicy.isExactMatch(normalizedName, normalizedAddress, advertisedDeviceId)) {
                     found.compareAndSet(
                         null,
                         candidate.copy(displayName = normalizedName.ifBlank { targetName ?: device.address.orEmpty() })
@@ -319,7 +317,7 @@ object DoorBle {
                     latch.countDown()
                     return
                 }
-                if (hasTargetService) {
+                if (scanPolicy.acceptsFallback(hasTargetService, advertisedDeviceId)) {
                     fallback.updateAndGet { current ->
                         when {
                             current == null -> candidate.copy(matchedByFallback = true)
@@ -335,6 +333,7 @@ object DoorBle {
             }
 
             override fun onScanFailed(errorCode: Int) {
+                scanFailureCode.set(errorCode)
                 latch.countDown()
             }
         }
@@ -354,8 +353,7 @@ object DoorBle {
             runCatching { scanner.stopScan(callback) }
         }
 
-        found.get()?.let { return it }
-        fallback.get()?.let { return it }
+        resolveScanDevice(scanFailureCode.get(), found.get(), fallback.get())?.let { return it }
 
         val seenSummary = synchronized(candidates) {
             candidates.take(5).joinToString("\n") { candidate ->
@@ -652,7 +650,7 @@ object DoorBle {
         private val deviceId: Int
     ) {
         private val connectionEvents = ArrayBlockingQueue<ConnectionEvent>(4)
-        private val serviceEvents = ArrayBlockingQueue<Int>(2)
+        private val serviceEvents = ArrayBlockingQueue<ServiceEvent>(2)
         private val descriptorEvents = ArrayBlockingQueue<DescriptorEvent>(4)
         private val writeEvents = ArrayBlockingQueue<WriteEvent>(16)
         private val notificationEvents = ArrayBlockingQueue<NotificationEvent>(16)
@@ -663,11 +661,11 @@ object DoorBle {
 
         private val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                connectionEvents.offer(ConnectionEvent(status, newState))
+                connectionEvents.offer(ConnectionEvent(gatt, status, newState))
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                serviceEvents.offer(status)
+                serviceEvents.offer(ServiceEvent(gatt, status))
             }
 
             override fun onDescriptorWrite(
@@ -675,7 +673,7 @@ object DoorBle {
                 descriptor: BluetoothGattDescriptor,
                 status: Int
             ) {
-                descriptorEvents.offer(DescriptorEvent(descriptor.uuid, status))
+                descriptorEvents.offer(DescriptorEvent(gatt, descriptor.uuid, status))
             }
 
             override fun onCharacteristicWrite(
@@ -683,7 +681,7 @@ object DoorBle {
                 characteristic: BluetoothGattCharacteristic,
                 status: Int
             ) {
-                writeEvents.offer(WriteEvent(characteristic.uuid, status))
+                writeEvents.offer(WriteEvent(gatt, characteristic.uuid, status))
             }
 
             override fun onCharacteristicChanged(
@@ -692,6 +690,7 @@ object DoorBle {
             ) {
                 notificationEvents.offer(
                     NotificationEvent(
+                        gatt,
                         characteristic.uuid,
                         characteristic.value?.clone() ?: ByteArray(0)
                     )
@@ -703,7 +702,7 @@ object DoorBle {
                 characteristic: BluetoothGattCharacteristic,
                 value: ByteArray
             ) {
-                notificationEvents.offer(NotificationEvent(characteristic.uuid, value.clone()))
+                notificationEvents.offer(NotificationEvent(gatt, characteristic.uuid, value.clone()))
             }
 
             override fun onCharacteristicRead(
@@ -714,6 +713,7 @@ object DoorBle {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     notificationEvents.offer(
                         NotificationEvent(
+                            gatt,
                             characteristic.uuid,
                             characteristic.value?.clone() ?: ByteArray(0)
                         )
@@ -728,7 +728,7 @@ object DoorBle {
                 status: Int
             ) {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    notificationEvents.offer(NotificationEvent(characteristic.uuid, value.clone()))
+                    notificationEvents.offer(NotificationEvent(gatt, characteristic.uuid, value.clone()))
                 }
             }
         }
@@ -756,7 +756,7 @@ object DoorBle {
             val connectedGatt = connectGattOnMainThread()
             gatt = connectedGatt
 
-            val connection = connectionEvents.poll(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val connection = connectionEvents.pollForGatt(connectedGatt, CONNECT_TIMEOUT_MS) { it.gatt }
                 ?: throw DoorBleException("连接门锁超时")
             if (connection.status != BluetoothGatt.GATT_SUCCESS ||
                 connection.newState != BluetoothProfile.STATE_CONNECTED
@@ -770,7 +770,8 @@ object DoorBle {
             if (connectedGatt.discoverServices() != true) {
                 throw DoorBleException("发现蓝牙服务失败")
             }
-            val serviceStatus = serviceEvents.poll(SERVICE_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val serviceStatus = serviceEvents
+                .pollForGatt(connectedGatt, SERVICE_DISCOVERY_TIMEOUT_MS) { it.gatt }?.status
                 ?: throw DoorBleException("发现蓝牙服务超时")
             if (serviceStatus != BluetoothGatt.GATT_SUCCESS) {
                 throw DoorBleException("发现蓝牙服务失败: $serviceStatus")
@@ -788,7 +789,7 @@ object DoorBle {
 
         private fun connectGattOnMainThread(): BluetoothGatt {
             val latch = CountDownLatch(1)
-            val createdGatt = AtomicReference<BluetoothGatt?>()
+            val handoff = GattHandoff<BluetoothGatt>()
             val failure = AtomicReference<Throwable?>()
 
             Handler(Looper.getMainLooper()).post {
@@ -798,7 +799,7 @@ object DoorBle {
                     } else {
                         device.connectGatt(context, false, callback)
                     }
-                    createdGatt.set(gatt)
+                    handoff.publish(gatt)?.let { closeGatt(it) }
                 } catch (throwable: Throwable) {
                     failure.set(throwable)
                 } finally {
@@ -806,11 +807,20 @@ object DoorBle {
                 }
             }
 
-            if (!latch.await(MAIN_THREAD_POST_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                throw DoorBleException("主线程创建蓝牙连接超时")
+            try {
+                if (!latch.await(MAIN_THREAD_POST_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    throw DoorBleException("主线程创建蓝牙连接超时")
+                }
+            } catch (exception: Exception) {
+                // Publication may have won the lock before countDown released the worker.
+                handoff.expire()?.let { closeGatt(it) }
+                throw exception
             }
-            failure.get()?.let { throw DoorBleException("创建蓝牙连接失败", it) }
-            return createdGatt.get() ?: throw DoorBleException("蓝牙连接创建失败")
+            failure.get()?.let {
+                handoff.expire()?.let { gatt -> closeGatt(gatt) }
+                throw DoorBleException("创建蓝牙连接失败", it)
+            }
+            return handoff.take() ?: throw DoorBleException("蓝牙连接创建失败")
         }
 
         fun writeAndAwait(frame: ByteArray): BleResponse {
@@ -843,13 +853,13 @@ object DoorBle {
                 throw DoorBleException("发送蓝牙命令失败")
             }
 
-            val writeEvent = writeEvents.poll(OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val writeEvent = writeEvents.pollForGatt(connectedGatt, OPERATION_TIMEOUT_MS) { it.gatt }
                 ?: throw DoorBleException("等待蓝牙写入确认超时")
             if (writeEvent.uuid != characteristic.uuid || writeEvent.status != BluetoothGatt.GATT_SUCCESS) {
                 throw DoorBleException("蓝牙写入失败: ${writeEvent.status}")
             }
 
-            val notification = notificationEvents.poll(OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val notification = notificationEvents.pollForGatt(connectedGatt, OPERATION_TIMEOUT_MS) { it.gatt }
                 ?: throw DoorBleException("等待门锁响应超时")
             if (notification.uuid != readCharacteristic?.uuid) {
                 throw DoorBleException("收到未知蓝牙响应")
@@ -892,7 +902,7 @@ object DoorBle {
             if (!started) {
                 throw DoorBleException("写入通知描述符失败")
             }
-            val event = descriptorEvents.poll(OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val event = descriptorEvents.pollForGatt(gatt, OPERATION_TIMEOUT_MS) { it.gatt }
                 ?: throw DoorBleException("等待通知描述符确认超时")
             if (event.uuid != descriptor.uuid || event.status != BluetoothGatt.GATT_SUCCESS) {
                 throw DoorBleException("启用通知失败: ${event.status}")
@@ -900,9 +910,13 @@ object DoorBle {
         }
 
         private fun closeCurrentGatt() {
+            closeGatt(gatt)
+            gatt = null
+        }
+
+        private fun closeGatt(gatt: BluetoothGatt?) {
             runCatching { gatt?.disconnect() }
             runCatching { gatt?.close() }
-            gatt = null
         }
 
         private fun resetQueues() {
@@ -915,10 +929,11 @@ object DoorBle {
 
     }
 
-    private data class ConnectionEvent(val status: Int, val newState: Int)
-    private data class DescriptorEvent(val uuid: UUID, val status: Int)
-    private data class WriteEvent(val uuid: UUID, val status: Int)
-    private data class NotificationEvent(val uuid: UUID, val value: ByteArray)
+    private data class ConnectionEvent(val gatt: BluetoothGatt, val status: Int, val newState: Int)
+    private data class ServiceEvent(val gatt: BluetoothGatt, val status: Int)
+    private data class DescriptorEvent(val gatt: BluetoothGatt, val uuid: UUID, val status: Int)
+    private data class WriteEvent(val gatt: BluetoothGatt, val uuid: UUID, val status: Int)
+    private data class NotificationEvent(val gatt: BluetoothGatt, val uuid: UUID, val value: ByteArray)
     private data class DiscoveredDoorDevice(
         val device: BluetoothDevice,
         val address: String,
@@ -936,6 +951,95 @@ object DoorBle {
             return serviceUuids.contains(uuid)
         }
     }
+}
+
+// A closed GATT can still deliver callbacks after the retry clears the queues.
+internal fun <E, G : Any> ArrayBlockingQueue<E>.pollForGatt(
+    expectedGatt: G,
+    timeoutMs: Long,
+    nanoTime: () -> Long = System::nanoTime,
+    gattOf: (E) -> G
+): E? {
+    val deadline = nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (true) {
+        val remaining = deadline - nanoTime()
+        if (remaining <= 0L) return null
+        val event = poll(remaining, TimeUnit.NANOSECONDS) ?: return null
+        if (gattOf(event) === expectedGatt) return event
+    }
+}
+
+/**
+ * Serializes publication of a connectGatt handle against worker timeout/interruption.
+ * Exactly one claimant receives a non-null handle, so the post and the worker cannot
+ * both close it or both leak it when timeout races with publication.
+ */
+internal class GattHandoff<G : Any> {
+    private val lock = Any()
+    private var expired = false
+    private var created: G? = null
+
+    /** Runs on the posting thread; returns a handle that must be closed immediately if expired. */
+    fun publish(handle: G?): G? = synchronized(lock) {
+        if (expired) {
+            handle
+        } else {
+            created = handle
+            null
+        }
+    }
+
+    /** Runs on the waiting worker after timeout/interruption; returns any published handle to close. */
+    fun expire(): G? = synchronized(lock) {
+        expired = true
+        created.also { created = null }
+    }
+
+    /** Runs on a timely worker after the latch released; transfers the published handle to the session. */
+    fun take(): G? = synchronized(lock) {
+        created.also { created = null }
+    }
+}
+
+/**
+ * Pure scan-target selection rules. A blank cached MAC must not allow a name-substring
+ * match (XN-12 matching XN-120) or an arbitrary service advertiser with another parsed ID.
+ */
+internal class BleScanPolicy(
+    private val configuredDeviceId: Int,
+    private val targetAddress: String,
+    private val targetName: String?
+) {
+    fun isExactMatch(
+        normalizedName: String,
+        normalizedAddress: String,
+        advertisedDeviceId: Int?
+    ): Boolean {
+        val addressMatches = targetAddress.isNotBlank() && normalizedAddress == targetAddress
+        val nameMatches = targetAddress.isNotBlank() && targetName != null &&
+            (
+                normalizedName == targetName ||
+                    normalizedName.startsWith("$targetName-") ||
+                    normalizedName.contains(targetName)
+                )
+        val deviceIdMatches = configuredDeviceId > 0 && advertisedDeviceId == configuredDeviceId
+        return addressMatches || nameMatches || deviceIdMatches
+    }
+
+    fun acceptsFallback(hasTargetService: Boolean, advertisedDeviceId: Int?): Boolean {
+        return hasTargetService && (targetAddress.isNotBlank() || advertisedDeviceId == null)
+    }
+}
+
+internal fun <T : Any> resolveScanDevice(
+    failureCode: Int?,
+    found: T?,
+    fallback: T?
+): T? {
+    failureCode?.let {
+        throw DoorBleException("蓝牙扫描失败（扫描阶段，平台错误码=$it）")
+    }
+    return found ?: fallback
 }
 
 data class BleDoorOpenResult(

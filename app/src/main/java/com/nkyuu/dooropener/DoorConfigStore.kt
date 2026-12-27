@@ -9,21 +9,31 @@ class DoorConfigStore(context: Context) {
     private val preferences: SharedPreferences =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
     private val cipher = DoorConfigCipher()
+    private val writer = CredentialWriter({ readSnapshot(migrate = false) }, ::writeSnapshot)
 
-    fun load(): DoorCredentialSnapshot? {
+    fun load(): DoorCredentialSnapshot? = synchronized(snapshotLock) {
+        readSnapshot(migrate = true)
+    }
+
+    private fun readSnapshot(migrate: Boolean): DoorCredentialSnapshot? {
         val encrypted = preferences.getString(KEY_ENCRYPTED_SNAPSHOT, null)
         if (!encrypted.isNullOrBlank()) {
             return runCatching { decodeEncryptedSnapshot(encrypted) }.getOrNull()
         }
 
         val legacy = loadLegacySnapshot() ?: return null
-        runCatching { save(legacy) }
-        clearLegacyKeys()
-        return legacy
+        if (!migrate) return legacy
+        return runCatching { writer.save(legacy) }.getOrDefault(legacy)
     }
 
     fun save(snapshot: DoorCredentialSnapshot) {
-        val normalized = snapshot.copy(credentialHex = snapshot.credentialHex.uppercase())
+        writer.save(snapshot)
+    }
+
+    fun saveIfCurrent(expected: DoorCredentialSnapshot, fresh: DoorCredentialSnapshot) =
+        writer.updateIfCurrent(expected) { fresh }
+
+    private fun writeSnapshot(normalized: DoorCredentialSnapshot) {
         val json = JSONObject()
             .put(KEY_SERVER_URL, normalized.serverUrl)
             .put(KEY_AUTH_SERVER_URL, normalized.authServerUrl)
@@ -46,18 +56,8 @@ class DoorConfigStore(context: Context) {
         clearLegacyKeys()
     }
 
-    fun updateCredential(credentialHex: String) {
-        if (!credentialHex.matches(Regex("^[0-9A-F]{64}$", RegexOption.IGNORE_CASE))) {
-            return
-        }
-        val current = load() ?: return
-        save(
-            current.copy(
-                credentialHex = credentialHex.uppercase(),
-                updatedAt = System.currentTimeMillis()
-            )
-        )
-    }
+    fun updateCredential(expected: DoorCredentialSnapshot, credentialHex: String) =
+        writer.updateCredential(expected, credentialHex)
 
     fun hasUsableCredential(): Boolean {
         return load()?.hasOfflineCredential() == true
@@ -151,6 +151,46 @@ class DoorConfigStore(context: Context) {
         private const val KEY_CREDENTIAL = "credential_hex"
         private const val KEY_SESSION_SECRET = "session_secret"
         private const val KEY_UPDATED_AT = "updated_at"
+    }
+}
+
+// Every activity uses the same preferences entry, including during legacy migration.
+private val snapshotLock = Any()
+
+internal class CredentialWriter(
+    private val read: () -> DoorCredentialSnapshot?,
+    private val write: (DoorCredentialSnapshot) -> Unit
+) {
+    fun save(snapshot: DoorCredentialSnapshot) = synchronized(snapshotLock) {
+        publish(snapshot, read())
+    }
+
+    fun updateCredential(expected: DoorCredentialSnapshot, credentialHex: String): DoorCredentialSnapshot? {
+        if (!credentialHex.matches(Regex("^[0-9A-F]{64}$", RegexOption.IGNORE_CASE))) return null
+        return updateIfCurrent(expected) {
+            it.copy(credentialHex = credentialHex, updatedAt = System.currentTimeMillis())
+        }
+    }
+
+    fun updateIfCurrent(
+        expected: DoorCredentialSnapshot,
+        update: (DoorCredentialSnapshot) -> DoorCredentialSnapshot
+    ): DoorCredentialSnapshot? = synchronized(snapshotLock) {
+        val current = read() ?: return null
+        if (current.userId != expected.userId ||
+            current.deviceId != expected.deviceId ||
+            current.updatedAt != expected.updatedAt
+        ) return null
+        publish(update(current), current)
+    }
+
+    private fun publish(snapshot: DoorCredentialSnapshot, current: DoorCredentialSnapshot?): DoorCredentialSnapshot {
+        val revision = if (current == null || snapshot.updatedAt > current.updatedAt) {
+            snapshot.updatedAt
+        } else {
+            Math.addExact(current.updatedAt, 1L)
+        }
+        return snapshot.copy(credentialHex = snapshot.credentialHex.uppercase(), updatedAt = revision).also(write)
     }
 }
 

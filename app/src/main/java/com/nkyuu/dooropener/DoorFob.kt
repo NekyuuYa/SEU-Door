@@ -260,6 +260,7 @@ object DoorFob {
         private val descriptorEvents = ArrayBlockingQueue<FobDescriptorEvent>(4)
         private val writeEvents = ArrayBlockingQueue<FobWriteEvent>(4)
         private val notificationEvents = ArrayBlockingQueue<FobNotificationEvent>(16)
+        private val statusReader = StatusReader(notificationEvents)
 
         private var gatt: BluetoothGatt? = null
         private var deviceInfoCharacteristic: BluetoothGattCharacteristic? = null
@@ -323,7 +324,7 @@ object DoorFob {
                 status: Int
             ) {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    notificationEvents.offer(
+                    statusReader.offerRead(
                         FobNotificationEvent(
                             characteristic.uuid,
                             characteristic.value?.clone() ?: ByteArray(0)
@@ -339,7 +340,7 @@ object DoorFob {
                 status: Int
             ) {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
-                    notificationEvents.offer(
+                    statusReader.offerRead(
                         FobNotificationEvent(characteristic.uuid, value.clone())
                     )
                 }
@@ -412,7 +413,7 @@ object DoorFob {
 
         private fun connectGattOnMainThread(): BluetoothGatt {
             val latch = CountDownLatch(1)
-            val createdGatt = AtomicReference<BluetoothGatt?>()
+            val handoff = GattHandoff<BluetoothGatt>()
             val failure = AtomicReference<Throwable?>()
 
             Handler(Looper.getMainLooper()).post {
@@ -422,7 +423,7 @@ object DoorFob {
                     } else {
                         device.connectGatt(context, false, callback)
                     }
-                    createdGatt.set(gatt)
+                    handoff.publish(gatt)?.let { closeGatt(it) }
                 } catch (throwable: Throwable) {
                     failure.set(throwable)
                 } finally {
@@ -430,11 +431,19 @@ object DoorFob {
                 }
             }
 
-            if (!latch.await(MAIN_THREAD_POST_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                throw DoorFobException("主线程创建蓝牙连接超时")
+            try {
+                if (!latch.await(MAIN_THREAD_POST_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    throw DoorFobException("主线程创建蓝牙连接超时")
+                }
+            } catch (exception: Exception) {
+                handoff.expire()?.let { closeGatt(it) }
+                throw exception
             }
-            failure.get()?.let { throw DoorFobException("创建蓝牙连接失败", it) }
-            return createdGatt.get() ?: throw DoorFobException("蓝牙连接创建失败")
+            failure.get()?.let {
+                handoff.expire()?.let { gatt -> closeGatt(gatt) }
+                throw DoorFobException("创建蓝牙连接失败", it)
+            }
+            return handoff.take() ?: throw DoorFobException("蓝牙连接创建失败")
         }
 
         /**
@@ -507,33 +516,14 @@ object DoorFob {
 
         /**
          * 读取状态特征 (0xFF13) 的最新值。
-         * 优先从通知事件中获取（写入凭证后设备会推送状态通知），
-         * 若通知超时则直接读取。
+         * 首次通知超时后，本次会话只使用主动读取的结果。
          */
-        fun readStatus(): Int {
-            // 先等通知（写入 0xFF12 后设备通常会推送状态到 0xFF13）
-            val notification = notificationEvents.poll(OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            if (notification != null && notification.uuid == STATUS_UUID) {
-                return notification.value.firstOrNull()?.toInt() ?: -1
-            }
-
-            // 通知未到达，直接读取
+        fun readStatus(): Int = statusReader.awaitStatus {
             val gatt = this.gatt ?: throw DoorFobException("蓝牙未连接")
             val characteristic = statusCharacteristic
                 ?: throw DoorFobException("状态特征未就绪")
-
-            val started = gatt.readCharacteristic(characteristic)
-            if (!started) {
-                throw DoorFobException("读取状态失败")
-            }
-
-            val readEvent = notificationEvents.poll(OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                ?: throw DoorFobException("等待状态响应超时")
-            if (readEvent.uuid != STATUS_UUID) {
-                throw DoorFobException("收到未知状态响应")
-            }
-            return readEvent.value.firstOrNull()?.toInt() ?: -1
-        }
+            gatt.readCharacteristic(characteristic)
+        }.value.firstOrNull()?.toInt() ?: -1
 
         fun close() {
             closeCurrentGatt()
@@ -576,9 +566,13 @@ object DoorFob {
         }
 
         private fun closeCurrentGatt() {
+            closeGatt(gatt)
+            gatt = null
+        }
+
+        private fun closeGatt(gatt: BluetoothGatt?) {
             runCatching { gatt?.disconnect() }
             runCatching { gatt?.close() }
-            gatt = null
         }
 
         private fun resetQueues() {
@@ -588,6 +582,42 @@ object DoorFob {
             descriptorEvents.clear()
             writeEvents.clear()
             notificationEvents.clear()
+            statusReader.reset()
+        }
+    }
+
+    internal class StatusReader(
+        private val notificationEvents: ArrayBlockingQueue<FobNotificationEvent>,
+        private val timeoutMs: Long = OPERATION_TIMEOUT_MS
+    ) {
+        private val statusReads = ArrayBlockingQueue<FobNotificationEvent>(1)
+        private var readOnly = false
+
+        fun offerRead(event: FobNotificationEvent) {
+            val queue = if (event.uuid == STATUS_UUID) statusReads else notificationEvents
+            queue.offer(event)
+        }
+
+        fun awaitStatus(startRead: () -> Boolean): FobNotificationEvent {
+            if (!readOnly) {
+                val notification = notificationEvents.poll(timeoutMs, TimeUnit.MILLISECONDS)
+                if (notification?.uuid == STATUS_UUID) return notification
+                // 迟到的通知可能在下一次写入后才到达，无法区分它属于哪次写入。
+                readOnly = true
+            }
+
+            if (!startRead()) throw DoorFobException("读取状态失败")
+            val readEvent = statusReads.poll(timeoutMs, TimeUnit.MILLISECONDS)
+                ?: throw DoorFobException("等待状态响应超时")
+            if (readEvent.uuid != STATUS_UUID) {
+                throw DoorFobException("收到未知状态响应")
+            }
+            return readEvent
+        }
+
+        fun reset() {
+            statusReads.clear()
+            readOnly = false
         }
     }
 
@@ -596,7 +626,7 @@ object DoorFob {
     private data class FobConnectionEvent(val status: Int, val newState: Int)
     private data class FobDescriptorEvent(val uuid: UUID, val status: Int)
     private data class FobWriteEvent(val uuid: UUID, val status: Int)
-    private data class FobNotificationEvent(val uuid: UUID, val value: ByteArray)
+    internal data class FobNotificationEvent(val uuid: UUID, val value: ByteArray)
 
     private data class DiscoveredFobDevice(
         val device: BluetoothDevice,

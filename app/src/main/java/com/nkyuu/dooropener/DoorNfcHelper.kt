@@ -100,7 +100,7 @@ object DoorNfcHelper {
     private const val CMD_RETRIES = 3              // ReaderMode 干净通道：最多重试 3 次
     private const val INTENT_CMD_RETRIES = 1       // intent 派发通道：只试一次
     private const val RETRY_GAP_MS = 120L
-    private const val MAX_OPEN_ROUNDS = 2          // 首轮 + 凭证更新后重发一轮
+    private const val MAX_OPEN_ROUNDS = 3          // 首轮 + 门锁密钥重试 + 在线刷新重试
     private const val ACTIVATION_TIMEOUT_MS = 3_000
     private const val MAX_ACTIVATION_ROUNDS = 8
 
@@ -138,74 +138,31 @@ object DoorNfcHelper {
             // 1) device_id：intent 路径直接用系统解析好的 NDEF，否则读用户内存解析
             val devId = preParsedDeviceId ?: readDoorDeviceId(nfcA)
 
-            var currentCredential = credentialHex
-            var refreshed = false
-            var staleRefreshError: Exception? = null
-            var outcome: NfcOpenOutcome? = null
-
-            round@ for (round in 0 until MAX_OPEN_ROUNDS) {
-                if (isAborted()) throw NfcAbortedException()
-                val firstIntentRound = viaDispatchIntent && round == 0
-                val attempts = if (firstIntentRound) INTENT_CMD_RETRIES else CMD_RETRIES
-                nfcA.timeout = if (firstIntentRound) INTENT_CMD_TIMEOUT_MS else CMD_TIMEOUT_MS
-
-                // 2) 整条命令一次 transceive，门锁直接回响应
-                val command = DoorCrypto.buildNfcCommand(devId, currentCredential, projectId)
-                appendDebug("devId=$devId 轮次=${round + 1} 发送(${command.size}B)=${command.toHexCompact()}")
-
-                var decoded: DoorResponse? = null
-                var lastErr: Exception? = null
-                var attempt = 0
-                while (decoded == null && attempt < attempts) {
-                    if (isAborted()) throw NfcAbortedException()
-                    attempt++
-                    try {
-                        val resp = nfcA.transceive(command)
-                        appendDebug("响应 轮次=${round + 1}#${attempt}(${resp.size}B)=${resp.toHexCompact()}")
-                        if (resp.size >= 4 && resp[0] == DoorCrypto.FRAME_HEADER) {
-                            decoded = DoorCrypto.parseResponse(devId, resp)
-                        } else {
-                            appendDebug("响应 轮次=${round + 1}#${attempt} 非B1帧，重试")
-                        }
-                    } catch (e: Exception) {
-                        lastErr = e
-                        appendDebug("发送 轮次=${round + 1}#${attempt} 失败 ${e.javaClass.simpleName}:${e.message}")
+            // 2) 整条命令一次 transceive，门锁直接回响应；轮次状态机见 runNfcOpenRounds
+            runNfcOpenRounds(
+                deviceId = devId,
+                initialCredentialHex = credentialHex,
+                maxRounds = MAX_OPEN_ROUNDS,
+                attemptsForRound = { round ->
+                    if (viaDispatchIntent && round == 0) INTENT_CMD_RETRIES else CMD_RETRIES
+                },
+                buildCommand = { credential ->
+                    DoorCrypto.buildNfcCommand(devId, credential, projectId)
+                },
+                transceive = { command, round, _ ->
+                    nfcA.timeout = if (viaDispatchIntent && round == 0) {
+                        INTENT_CMD_TIMEOUT_MS
+                    } else {
+                        CMD_TIMEOUT_MS
                     }
-                    if (decoded == null && attempt < attempts) {
-                        SystemClock.sleep(RETRY_GAP_MS)
-                    }
-                }
-
-                val response = decoded
-                    ?: throw lastErr ?: LocalizedIOException(rawText("门锁未返回有效响应"))
-
-                if (response.isSuccess) {
-                    outcome = NfcOpenOutcome(devId, response, refreshed, staleRefreshError)
-                    break@round
-                }
-                if (response.resultCode !in STALE_CREDENTIAL_CODES ||
-                    onStaleCredential == null || refreshed
-                ) {
-                    outcome = NfcOpenOutcome(devId, response, refreshed, staleRefreshError)
-                    break@round
-                }
-
-                // 3) 凭证过期/落后：先试门锁在响应里直接下发的新链式密钥，否则在线刷新，随后同会话重发
-                try {
-                    currentCredential = onStaleCredential(response.resultCode, response.updatedCredentialHex)
-                    refreshed = true
-                    appendDebug("凭证已更新 轮次=${round + 1} code=${response.resultCode}，重发开门命令")
-                } catch (e: Exception) {
-                    staleRefreshError = e
-                    appendDebug(
-                        "凭证更新失败 轮次=${round + 1} code=${response.resultCode} " +
-                            "${e.javaClass.simpleName}:${e.message}"
-                    )
-                    outcome = NfcOpenOutcome(devId, response, refreshed, staleRefreshError)
-                    break@round
-                }
-            }
-            outcome ?: throw LocalizedIOException(rawText("门锁未返回有效响应"))
+                    nfcA.transceive(command)
+                },
+                parseResponse = { frame -> DoorCrypto.parseResponse(devId, frame) },
+                isAborted = isAborted,
+                onStaleCredential = onStaleCredential,
+                debug = ::appendDebug,
+                sleep = { SystemClock.sleep(RETRY_GAP_MS) }
+            )
         }
     }
 

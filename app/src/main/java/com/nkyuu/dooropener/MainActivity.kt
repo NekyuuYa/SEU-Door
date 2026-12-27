@@ -34,7 +34,6 @@ import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -118,6 +117,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         // 凭证防过期：本地凭证超过 24h 未更新（开门轮换/刷新都会推进 updatedAt）就静默刷一次
         private const val AUTO_REFRESH_CREDENTIAL_AGE_MS = 24 * 60 * 60 * 1000L
         private const val AUTO_REFRESH_RETRY_GAP_MS = 6 * 60 * 60 * 1000L
+        private val accountRevision = AccountRevision()
 
         // 失败恢复：toggle ReaderMode 强制 NFC 栈重新评估场内标签的循环参数
         private const val RECOVERY_ROUNDS = 3
@@ -616,9 +616,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                             password = password,
                             code = captcha.takeIf { it.isNotBlank() }
                         )
-                        store.save(fresh)
+                        val revision = accountRevision.commitLogin { store.save(fresh) }
                         runOnUiThread {
-                            hasCredential = fresh.hasOfflineCredential()
+                            if (!updateCredentialFlag(revision, fresh)) return@runOnUiThread
                             updateIdleStatus()
                             Toast.makeText(this, getString(R.string.tst_syn), Toast.LENGTH_SHORT).show()
                             dialog.dismiss()
@@ -807,7 +807,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
     /** 手动刷新凭证：优先用缓存 sessionSecret 直接拉取，失败再回落到完整登录。 */
     private fun refreshCredential() {
-        val snapshot = store.load()
+        val (snapshot, revision) = accountRevision.capture { store.load() }
         if (snapshot == null || snapshot.phone.isBlank()) {
             showConfigDialog()
             return
@@ -828,15 +828,17 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
         Thread {
             try {
-                val fresh = try {
-                    DoorApi().refreshCredentialOnly(snapshot)
-                } catch (fallback: Exception) {
-                    if (snapshot.password.isBlank()) throw fallback
-                    DoorApi().syncCredential(snapshot.phone, snapshot.password)
-                }
-                store.save(fresh)
+                val fresh = runWithPasswordFallback(
+                    hasPassword = snapshot.password.isNotBlank(),
+                    refresh = { DoorApi().refreshCredentialOnly(snapshot) },
+                    passwordFallback = {
+                        DoorApi().syncCredential(snapshot.phone, snapshot.password)
+                    }
+                )
+                val saved = accountRevision.runIfCurrent(revision) { store.save(fresh) }
+                if (!saved) return@Thread
                 runOnUiThread {
-                    hasCredential = fresh.hasOfflineCredential()
+                    if (!updateCredentialFlag(revision, fresh)) return@runOnUiThread
                     Toast.makeText(this, getString(R.string.tst_rfr), Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
@@ -862,6 +864,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         }.start()
     }
 
+    private fun updateCredentialFlag(revision: AccountRevision.Token, fresh: DoorCredentialSnapshot): Boolean =
+        accountRevision.runIfCurrent(revision) { hasCredential = fresh.hasOfflineCredential() }
+
     /**
      * 通过 IAlixPay AIDL 拉起支付宝 app 完成快捷登录授权（无 SDK、无内嵌 WebView）。
      * 全程一个工作线程：取 auth_info → Pay() 阻塞授权 → 换登录态并保存（password 留空）。
@@ -878,13 +883,13 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 val authInfo = DoorApi().fetchAlipayAuthInfo()
                 val authCode = DoorAlipayAuth.authorize(this, authInfo)
                 val fresh = DoorApi().syncCredentialWithAlipay(authCode)
-                store.save(fresh)
+                val revision = accountRevision.commitLogin { store.save(fresh) }
                 DoorOfflineLog.append(
                     "AUTH",
                     "Alipay login complete project=${fresh.projectId} app=${fresh.appId} device=${fresh.deviceId} credentialPresent=${fresh.hasOfflineCredential()}"
                 )
                 runOnUiThread {
-                    hasCredential = fresh.hasOfflineCredential()
+                    if (!updateCredentialFlag(revision, fresh)) return@runOnUiThread
                     Toast.makeText(this, getString(R.string.tst_syn), Toast.LENGTH_SHORT).show()
                     configDialog?.dismiss()
                 }
@@ -1057,6 +1062,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     outcome.details
                 }
                 runOnUiThread {
+                    if (!isCurrent()) return@runOnUiThread
                     setNfc(
                         outcome.title,
                         details,
@@ -1064,16 +1070,19 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     )
                 }
             }
-        } catch (e: NfcAbortedException) {
-            // 被更新的标签事件抢占，本流水线结果作废
+        } catch (_: NfcAbortedException) {
+            // 被更新的标签事件抢占，本流水线结果作废，但保留可追踪的取消原因
+            DoorOfflineLog.append("NFC", "attempt cancelled: superseded by newer tag generation=$generation")
         } finally {
-            if (claimedBusy) busy.set(false)
-            if (nfcGeneration.get() == generation) {
-                nfcWorkPending.set(false)
-            }
-            if (claimedBusy) {
-                runOnUiThread { setBusyState(false) }
-            }
+            releaseNfcPipeline(
+                claimedBusy = claimedBusy,
+                generation = generation,
+                currentGeneration = { nfcGeneration.get() },
+                busy = busy,
+                pending = nfcWorkPending,
+                postUi = { runnable -> runOnUiThread(runnable) },
+                clearBusyUi = { setBusyState(false) }
+            )
         }
     }
 
@@ -1094,6 +1103,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         DoorNfcHelper.clearDebug()
         DoorNfcHelper.appendDebug("开始NFC开门 uid=$uid intent=$viaDispatchIntent")
         try {
+            var exchange = snapshot
             val outcome = DoorNfcHelper.openDoorSingleSession(
                 tag = tag,
                 credentialHex = snapshot.credentialHex,
@@ -1102,14 +1112,15 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 viaDispatchIntent = viaDispatchIntent,
                 isAborted = { !isCurrent() },
                 onStaleCredential = { code, lockProvidedKey ->
-                    if (code == 27 && lockProvidedKey != null) {
+                    val retry = if (code == 27 && lockProvidedKey != null) {
                         // 门锁在响应帧里直接下发了当前链式密钥（同 BLE 0x76/0x77 的语义）
-                        store.updateCredential(lockProvidedKey)
                         DoorNfcHelper.appendDebug("使用门锁下发的新链式密钥重试")
-                        lockProvidedKey
+                        store.updateCredential(exchange, lockProvidedKey)
                     } else {
-                        refreshStaleCredential(snapshot, code)
+                        refreshStaleCredential(exchange, code, isCurrent)
                     }
+                    exchange = retry ?: throw DoorApiException(rawText("本地凭证已变化，请重试"))
+                    exchange.credentialHex
                 }
             )
             val decoded = outcome.response
@@ -1121,9 +1132,11 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
             // 门锁每次成功开锁可能轮换链式密钥（响应帧 7..39 字节携带新密钥），
             // 必须持久化，否则下次开门必然落后一拍报 27、被迫手动刷新
-            decoded.updatedCredentialHex?.let { store.updateCredential(it) }
+            if (decoded.crcValid == true) {
+                nfcCredentialPersistenceTarget(decoded)?.let { store.updateCredential(exchange, it) }
+            }
 
-            if (decoded.isSuccess) {
+            if (decoded.crcValid == true && decoded.isSuccess) {
                 val refreshNote = if (outcome.refreshedCredential) {
                     getString(R.string.dt_nop, rawText("凭证已自动更新，本次直接开门").resolve(this))
                 } else {
@@ -1179,23 +1192,29 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
     /**
      * 门锁报 24/25/27 时在线刷新凭证。在 NFC 会话保持期间调用（网络往返期间标签须保持在场），
-     * 失败抛出由调用方决定回退与提示。返回新的 credentialHex。
+     * 失败抛出由调用方决定回退与提示。返回重试使用的已保存快照；本地凭证已变化或已被抢占时返回 null。
      */
-    private fun refreshStaleCredential(snapshot: DoorCredentialSnapshot, resultCode: Int): String {
+    private fun refreshStaleCredential(
+        snapshot: DoorCredentialSnapshot,
+        resultCode: Int,
+        isCurrent: () -> Boolean
+    ): DoorCredentialSnapshot? {
         DoorNfcHelper.appendDebug("门锁要求凭证更新 code=$resultCode，开始在线刷新")
-        val fresh = try {
-            DoorApi().refreshCredentialOnly(snapshot)
-        } catch (fallback: Exception) {
-            if (snapshot.password.isBlank()) throw fallback
-            DoorApi().syncCredential(snapshot.phone, snapshot.password)
-        }
+        val fresh = runWithPasswordFallback(
+            hasPassword = snapshot.password.isNotBlank(),
+            refresh = { DoorApi().refreshCredentialOnly(snapshot) },
+            passwordFallback = {
+                DoorApi().syncCredential(snapshot.phone, snapshot.password)
+            }
+        )
         if (!fresh.hasOfflineCredential()) {
             throw DoorApiException(rawText("服务器未返回有效凭证"))
         }
-        store.save(fresh)
+        if (!isCurrent()) return null
+        val saved = store.saveIfCurrent(snapshot, fresh) ?: return null
         hasCredential = true
         DoorNfcHelper.appendDebug("凭证在线刷新完成 deviceId=${fresh.deviceId}")
-        return fresh.credentialHex
+        return saved
     }
 
     private fun staleRefreshErrorText(e: Exception): String {
@@ -1216,22 +1235,20 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val waiter = CompletableFuture<Tag>()
         discoveryWaiter.set(waiter)
         try {
-            repeat(RECOVERY_ROUNDS) {
-                if (!isCurrent() || !isResumed) return null
-                runOnUiThread { nfcAdapter?.disableReaderMode(this) }
-                SystemClock.sleep(RECOVERY_TOGGLE_GAP_MS)
-                if (!isCurrent() || !isResumed) return null
-                runOnUiThread { if (isResumed) enableReaderModeNow() }
-                try {
-                    return waiter.get(RECOVERY_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                } catch (_: TimeoutException) {
-                    // 本轮 toggle 未重新发现标签，继续下一轮
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return null
-                }
-            }
-            return null
+            return awaitRecoveryRounds(
+                rounds = RECOVERY_ROUNDS,
+                isCurrent = isCurrent,
+                isResumed = { isResumed },
+                toggle = {
+                    runOnUiThread { nfcAdapter?.disableReaderMode(this) }
+                    SystemClock.sleep(RECOVERY_TOGGLE_GAP_MS)
+                },
+                enable = {
+                    runOnUiThread { if (isResumed) enableReaderModeNow() }
+                },
+                await = { waiter.get(RECOVERY_DISCOVERY_TIMEOUT_MS, TimeUnit.MILLISECONDS) },
+                log = { DoorOfflineLog.append("NFC", it) }
+            )
         } finally {
             discoveryWaiter.compareAndSet(waiter, null)
             // 取消等待者：若 onTagDiscovered 恰在放弃后完成它，complete 会返回 false，
@@ -1265,9 +1282,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     setNfc(getString(R.string.st_hold), progress, DoorStatusKind.Busy)
                 }
             }
-            store.save(fresh)
+            val revision = accountRevision.commitLogin { store.save(fresh) }
             runOnUiThread {
-                hasCredential = true
+                if (!updateCredentialFlag(revision, fresh)) return@runOnUiThread
                 setNfc(
                     getString(R.string.st_ok),
                     rawText("数字钥匙激活成功").resolve(this),
@@ -1295,8 +1312,8 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
      */
     private fun maybeAutoRefreshCredential() {
         if (busy.get() || nfcWorkPending.get()) return
-        val snapshot = store.load() ?: return
-        if (!snapshot.hasOfflineCredential() || snapshot.sessionSecret.isBlank()) return
+        val (snapshot, revision) = accountRevision.capture { store.load() }
+        if (snapshot == null || !snapshot.hasOfflineCredential() || snapshot.sessionSecret.isBlank()) return
         val now = System.currentTimeMillis()
         if (now - snapshot.updatedAt < AUTO_REFRESH_CREDENTIAL_AGE_MS) return
         if (now - prefs.getLong(PREF_LAST_AUTO_REFRESH, 0L) < AUTO_REFRESH_RETRY_GAP_MS) return
@@ -1307,10 +1324,11 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         Thread {
             try {
                 val fresh = DoorApi().refreshCredentialOnly(snapshot)
-                store.save(fresh)
+                val saved = accountRevision.runIfCurrent(revision) { store.save(fresh) }
+                if (!saved) return@Thread
                 DoorOfflineLog.append("AUTH", "auto credential refresh ok")
                 runOnUiThread {
-                    hasCredential = fresh.hasOfflineCredential()
+                    if (!updateCredentialFlag(revision, fresh)) return@runOnUiThread
                     updateIdleStatus()
                     Toast.makeText(this, getString(R.string.tst_rfr), Toast.LENGTH_SHORT).show()
                 }
@@ -1361,15 +1379,22 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             return
         }
 
-        if (!busy.compareAndSet(false, true)) {
+        val attempt = BleOpenAttempt(
+            snapshot.deviceId, snapshot.bleMac, busy,
+            post = ::runOnUiThread,
+            isDestroyed = { isDestroyed },
+            onIdle = { setBusyState(false) }
+        )
+        if (!attempt.tryLaunch { launchBleOpen(snapshot, attempt) }) {
             setBle(
                 getString(R.string.st_ble),
                 getString(R.string.sd_proc),
                 DoorStatusKind.Busy
             )
-            return
         }
+    }
 
+    private fun launchBleOpen(snapshot: DoorCredentialSnapshot, attempt: BleOpenAttempt) {
         setBusyState(true)
         setBle(
             getString(R.string.st_ble),
@@ -1383,14 +1408,16 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
         Thread {
             try {
-                val result = DoorBle.openDoor(this, snapshot) {
-                    runOnUiThread {
-                        setBle(getString(R.string.st_ble), it, DoorStatusKind.Busy)
+                val result = DoorBle.openDoor(this, snapshot) { message ->
+                    attempt.postUi {
+                        setBle(getString(R.string.st_ble), message, DoorStatusKind.Busy)
                     }
                 }
-                result.updatedCredentialHex?.let { store.updateCredential(it) }
-                runOnUiThread {
-                    if (result.updatedCredentialHex != null) {
+                val saved = result.updatedCredentialHex?.let {
+                    store.updateCredential(snapshot, it)
+                }
+                attempt.postUi {
+                    if (saved != null) {
                         hasCredential = true
                     }
                     val noteSuffix = result.note?.let { getString(R.string.dt_nop, it) }.orEmpty()
@@ -1408,7 +1435,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     )
                 }
             } catch (e: Exception) {
-                runOnUiThread {
+                attempt.postUi {
                     if (e is DoorCaptchaRequiredException) {
                         setBle(
                             getString(R.string.st_fail),
@@ -1425,8 +1452,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     }
                 }
             } finally {
-                busy.set(false)
-                runOnUiThread { setBusyState(false) }
+                attempt.finish()
             }
         }.start()
     }
