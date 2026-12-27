@@ -25,8 +25,8 @@ android {
         applicationId = "com.whxinna.userplatform"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.3.0"
+        versionCode = 7
+        versionName = "2.3.1"
 
         // Only ship the locales this app currently targets.
         resourceConfigurations.addAll(listOf("en", "zh-rCN"))

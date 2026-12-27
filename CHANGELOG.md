@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.3.1 (2026-12-27)
+
+### NFC 响应真实性校验与跨通道自动刷新重试
+- **NFC 命令字与结果码严格校验**：`DoorCrypto.parseResponse()` 校验响应 `commandId == 0x0D`，错命令字即使 CRC 合法也不判定为成功、不提取密钥。
+- **禁止失败帧污染本地凭证**：仅在 `crcValid == true && commandId == 0x0D && resultCode ∈ {0, 23, 27}` 时提取/持久化链式密钥，`24`/`25` 等失败帧及篡改 CRC 帧不再覆盖本地凭证（`NfcResponsePolicy` + `DoorCrypto` 双重守卫）。
+- **消除刷新“假成功”回吐旧凭证**：`DoorApi.refreshCredentialOnly()` 在服务器未返回有效新凭证时不再静默回退旧 key 并推进 `updatedAt`；`refreshStaleCredential()` 在 `24`/`25` 场景拒绝与旧失效凭证相同的响应，避免原地重试死循环。
+- **BLE 跨通道自动刷新重试**：`DoorBle.openDoor()` 补齐 `24`/`25` 自动在线刷新重试（与 NFC 对称），`27` 在锁端 `0x76/0x77` 失败时也可回落在线刷新并透出验证码跳转与失败原因。
+- **UI 区分与结构化诊断字段**：区分 `code=0`（开门成功）与 `code=23`（门锁状态已打开（23））；NFC 结果页与 `nfc_debug.txt` 增加 `cmd`、`code`、`crc`、`len` 与 `release` 版本号。
+- **回归测试**：新增错 `commandId`、`24`/`25` 失败帧、`27` 合法帧及篡改 CRC 禁提取断言（105/105 tests PASS）。
+
 ## v2.3.0 (2026-12-27)
 
 ### 可靠性与错误提示修复
