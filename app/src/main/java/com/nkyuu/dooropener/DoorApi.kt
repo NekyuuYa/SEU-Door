@@ -119,8 +119,7 @@ class DoorApi(private val authServerUrl: String = DEFAULT_AUTH_SERVER_URL) {
         }
 
         val normalizedCredential = normalizeCredentialHex(credential)
-            ?: snapshot.credentialHex.takeIf { it.isNotBlank() }
-            ?: ""
+            ?: throw DoorApiException(rawText("服务器未返回有效的离线凭证"))
 
         return snapshot.copy(
             credentialHex = normalizedCredential,

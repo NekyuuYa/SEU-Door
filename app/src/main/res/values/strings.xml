@@ -79,6 +79,7 @@ Reading tag</string>
     <string name="st_crd">Credential refreshed</string>
     <string name="st_fail">Unlock failed</string>
     <string name="st_hold">Hold near the door lock</string>
+    <string name="st_already_open">Lock already open (23)</string>
     <string name="st_ok">Unlocked</string>
     <string name="st_rfs">Refresh credential</string>
     <string name="tab_ble">Bluetooth</string>

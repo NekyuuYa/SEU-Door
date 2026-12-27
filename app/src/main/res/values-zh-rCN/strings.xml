@@ -80,6 +80,7 @@ UID: %3$s</string>
     <string name="st_crd">凭证已刷新</string>
     <string name="st_fail">开门失败</string>
     <string name="st_hold">请靠近门锁</string>
+    <string name="st_already_open">门锁状态已打开（23）</string>
     <string name="st_ok">开门成功</string>
     <string name="st_rfs">刷新凭证</string>
     <string name="tab_ble">蓝牙</string>

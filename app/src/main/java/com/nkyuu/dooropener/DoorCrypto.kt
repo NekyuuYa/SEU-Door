@@ -9,7 +9,8 @@ object DoorCrypto {
     const val FRAME_HEADER: Byte = 0xB1.toByte()
     const val BLE_FRAME_SIZE = 20
     const val BLE_DATA_SIZE = 16
-    private const val NFC_SUBCOMMAND: Byte = 0x0D
+    const val NFC_SUBCOMMAND_ID = 0x0D
+    private const val NFC_SUBCOMMAND: Byte = NFC_SUBCOMMAND_ID.toByte()
     private const val BLE_LENGTH_MARKER: Byte = 20
     private const val BLE_RESERVED: Byte = 0
     private const val UINT_MASK = 0xFFFF_FFFFL
@@ -259,10 +260,17 @@ object DoorCrypto {
         val calculatedCrc = crc8(byteArrayOf(frame[1], frame[2]) + plainPayload)
         val resultCode = plainPayload.getOrNull(NFC_RESULT_CODE_OFFSET)?.toInt()?.and(0xFF) ?: -1
         val crcValid = receivedCrc == calculatedCrc
-        val isSuccess = crcValid && (resultCode == 0 || resultCode == 23)
-        // 链式密钥不只在成功帧里出现：门锁报 27（需更新开锁密钥）时也会在响应帧
-        // 7..39 字节直接下发当前密钥（与 BLE 0x76/0x77 刷新同语义），失败帧载荷不足时自然返回 null
-        val updatedCredentialHex = extractUpdatedCredentialFromNfcPayload(plainPayload)
+        val commandMatches = commandId == NFC_SUBCOMMAND_ID
+        val isSuccess = crcValid && commandMatches && (resultCode == 0 || resultCode == 23)
+        // 仅在 CRC 与命令字均匹配且结果码允许携带新密钥（0/23 成功轮换，或 27 要求更新）时
+        // 提取 7..39 字节；24/25 等失败帧严禁把载荷字节误当作凭证落盘。
+        val updatedCredentialHex = if (
+            crcValid && commandMatches && (resultCode == 0 || resultCode == 23 || resultCode == 27)
+        ) {
+            extractUpdatedCredentialFromNfcPayload(plainPayload)
+        } else {
+            null
+        }
 
         return DoorResponse(
             commandId = commandId,

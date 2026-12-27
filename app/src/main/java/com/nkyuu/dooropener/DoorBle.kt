@@ -53,6 +53,7 @@ object DoorBle {
     fun openDoor(
         context: Context,
         snapshot: DoorCredentialSnapshot,
+        onStaleCredential: ((resultCode: Int) -> String)? = null,
         progress: (String) -> Unit = {}
     ): BleDoorOpenResult {
         val target = findDoorDevice(context, snapshot, progress)
@@ -79,23 +80,65 @@ object DoorBle {
 
             var updatedCredentialHex: String? = null
             var refreshedCredential = false
+            var staleRefreshError: Exception? = null
             if (openAttempt.resultCode == 27) {
                 DoorOfflineLog.append("BLE", "open requires credential refresh device=$deviceId")
                 progress("门锁要求刷新凭证")
-                val refresh = refreshCredential(context, session, deviceId, progress)
-                updatedCredentialHex = refresh.updatedCredentialHex
-                refreshedCredential = refresh.refreshed
-                progress("正在使用新凭证重试开门")
-                openAttempt = performOpenSequence(
-                    context = context,
-                    session = session,
-                    deviceId = deviceId,
-                    projectId = snapshot.projectId,
-                    credentialHex = refresh.updatedCredentialHex,
-                    progress = progress
-                )
+                val refreshedKey = try {
+                    val refresh = refreshCredential(context, session, deviceId, progress)
+                    updatedCredentialHex = refresh.updatedCredentialHex
+                    refreshedCredential = refresh.refreshed
+                    refresh.updatedCredentialHex
+                } catch (e: Exception) {
+                    if (onStaleCredential != null) {
+                        DoorOfflineLog.append("BLE", "lock refetch failed (${e.javaClass.simpleName}), trying online refresh")
+                        try {
+                            val onlineKey = onStaleCredential(27)
+                            updatedCredentialHex = onlineKey
+                            refreshedCredential = true
+                            onlineKey
+                        } catch (onlineErr: Exception) {
+                            staleRefreshError = onlineErr
+                            null
+                        }
+                    } else {
+                        throw e
+                    }
+                }
+                if (refreshedKey != null) {
+                    progress("正在使用新凭证重试开门")
+                    openAttempt = performOpenSequence(
+                        context = context,
+                        session = session,
+                        deviceId = deviceId,
+                        projectId = snapshot.projectId,
+                        credentialHex = refreshedKey,
+                        progress = progress
+                    )
+                }
+            } else if (openAttempt.resultCode in DoorNfcHelper.STALE_CREDENTIAL_CODES && onStaleCredential != null) {
+                val staleCode = openAttempt.resultCode
+                DoorOfflineLog.append("BLE", "open stale credential device=$deviceId code=$staleCode, trying online refresh")
+                progress("凭证已失效（code=$staleCode），正在在线刷新")
+                try {
+                    val onlineKey = onStaleCredential(staleCode)
+                    updatedCredentialHex = onlineKey
+                    refreshedCredential = true
+                    progress("正在使用新凭证重试开门")
+                    openAttempt = performOpenSequence(
+                        context = context,
+                        session = session,
+                        deviceId = deviceId,
+                        projectId = snapshot.projectId,
+                        credentialHex = onlineKey,
+                        progress = progress
+                    )
+                } catch (e: Exception) {
+                    staleRefreshError = e
+                    DoorOfflineLog.append("BLE", "online refresh failed code=$staleCode ${e.javaClass.simpleName}: ${e.message}")
+                }
             }
-            DoorOfflineLog.append("BLE", "open result device=$deviceId code=${openAttempt.resultCode}")
+            DoorOfflineLog.append("BLE", "open result device=$deviceId code=${openAttempt.resultCode} refreshed=$refreshedCredential")
 
             val success = openAttempt.resultCode == 0 || openAttempt.resultCode == 23
             val note = buildString {
@@ -126,6 +169,7 @@ object DoorBle {
                 credentialHex = if (snapshot.credentialHex.length == 64) snapshot.credentialHex else null,
                 updatedCredentialHex = updatedCredentialHex,
                 refreshedCredential = refreshedCredential,
+                staleRefreshError = staleRefreshError,
                 note = note,
                 headerPayload = openAttempt.headerPayload,
                 headerRequest = openAttempt.headerRequest,
@@ -1052,6 +1096,7 @@ data class BleDoorOpenResult(
     val credentialHex: String?,
     val updatedCredentialHex: String?,
     val refreshedCredential: Boolean,
+    val staleRefreshError: Exception? = null,
     val note: String?,
     val headerPayload: ByteArray,
     val headerRequest: ByteArray,

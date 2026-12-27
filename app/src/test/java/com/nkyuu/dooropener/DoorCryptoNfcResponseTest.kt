@@ -49,7 +49,7 @@ class DoorCryptoNfcResponseTest {
         val tampered = DoorCrypto.parseResponse(deviceId, tamperedFrame)
 
         assertEquals(valid.resultCode, tampered.resultCode)
-        assertEquals(valid.updatedCredentialHex, tampered.updatedCredentialHex)
+        assertNull(tampered.updatedCredentialHex)
         assertFalse(tampered.crcValid == true)
         assertFalse(tampered.isSuccess)
     }
@@ -70,8 +70,41 @@ class DoorCryptoNfcResponseTest {
         assertNull(nfcCredentialPersistenceTarget(tampered))
     }
 
-    private fun responseFrame(resultCode: Int): ByteArray {
-        val commandId = 0x0D.toByte()
+    @Test
+    fun wrongCommandIdWithValidCrcIsNeverSuccessAndNeverPersistsCredential() {
+        val response = DoorCrypto.parseResponse(deviceId, responseFrame(resultCode = 0, commandId = 0x0E))
+
+        assertTrue(response.crcValid == true)
+        assertEquals(0x0E, response.commandId)
+        assertFalse(response.isSuccess)
+        assertNull(response.updatedCredentialHex)
+        assertNull(nfcCredentialPersistenceTarget(response))
+    }
+
+    @Test
+    fun failureFrames24And25NeverExtractOrPersistCredentialBytes() {
+        for (code in listOf(24, 25)) {
+            val response = DoorCrypto.parseResponse(deviceId, responseFrame(resultCode = code))
+
+            assertTrue(response.crcValid == true)
+            assertEquals(code, response.resultCode)
+            assertFalse(response.isSuccess)
+            assertNull(response.updatedCredentialHex)
+            assertNull(nfcCredentialPersistenceTarget(response))
+        }
+    }
+
+    @Test
+    fun resultCode27WithValidCrcAndMatchingCommandStillProvidesCredential() {
+        val response = DoorCrypto.parseResponse(deviceId, responseFrame(resultCode = 27))
+
+        assertTrue(response.crcValid == true)
+        assertFalse(response.isSuccess)
+        assertNotNull(response.updatedCredentialHex)
+        assertEquals(response.updatedCredentialHex, nfcCredentialPersistenceTarget(response))
+    }
+
+    private fun responseFrame(resultCode: Int, commandId: Byte = 0x0D.toByte()): ByteArray {
         val plainPayload = ByteArray(36).apply {
             this[3] = resultCode.toByte()
             for (index in 4 until size) {

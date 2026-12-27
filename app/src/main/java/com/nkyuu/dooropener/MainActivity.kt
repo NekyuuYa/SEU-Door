@@ -1124,8 +1124,15 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 }
             )
             val decoded = outcome.response
+            val releaseTag = runCatching {
+                packageManager.getPackageInfo(packageName, 0).let { info ->
+                    "${info.versionName}(${info.longVersionCode})"
+                }
+            }.getOrDefault("unknown")
             DoorNfcHelper.appendDebug(
-                "解析结果: code=${decoded.resultCode} success=${decoded.isSuccess} " +
+                "解析结果: release=$releaseTag cmd=0x${decoded.commandId.toString(16).uppercase()} " +
+                    "len=${decoded.payloadSize} crcValid=${decoded.crcValid} " +
+                    "code=${decoded.resultCode} success=${decoded.isSuccess} " +
                     "refreshed=${outcome.refreshedCredential}"
             )
             DoorNfcHelper.flushDebug(uid, this)
@@ -1136,22 +1143,31 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 nfcCredentialPersistenceTarget(decoded)?.let { store.updateCredential(exchange, it) }
             }
 
+            val evidenceSuffix = getString(
+                R.string.dt_nop,
+                "cmd=0x${decoded.commandId.toString(16).uppercase()} code=${decoded.resultCode} crc=${decoded.crcValid} v=$releaseTag"
+            )
             if (decoded.crcValid == true && decoded.isSuccess) {
                 val refreshNote = if (outcome.refreshedCredential) {
                     getString(R.string.dt_nop, rawText("凭证已自动更新，本次直接开门").resolve(this))
                 } else {
                     ""
                 }
+                val title = if (decoded.resultCode == 23) {
+                    getString(R.string.st_already_open)
+                } else {
+                    getString(R.string.st_ok)
+                }
                 return DoorOpenResult(
                     success = true,
-                    title = getString(R.string.st_ok),
+                    title = title,
                     uid = uid,
                     details = getString(
                         R.string.sd_res,
                         decoded.resultMessageResId.resolve(this),
                         outcome.deviceId,
                         uid
-                    ) + refreshNote,
+                    ) + evidenceSuffix + refreshNote,
                     deviceId = outcome.deviceId
                 )
             }
@@ -1172,7 +1188,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     decoded.resultMessageResId.resolve(this),
                     outcome.deviceId,
                     uid
-                ) + staleNote,
+                ) + evidenceSuffix + staleNote,
                 deviceId = outcome.deviceId
             )
         } catch (e: NfcAbortedException) {
@@ -1209,6 +1225,11 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         )
         if (!fresh.hasOfflineCredential()) {
             throw DoorApiException(rawText("服务器未返回有效凭证"))
+        }
+        if ((resultCode == 24 || resultCode == 25) &&
+            fresh.credentialHex.equals(snapshot.credentialHex, ignoreCase = true)
+        ) {
+            throw DoorApiException(rawText("服务器返回的凭证与当前已失效凭证相同，无法重试"))
         }
         if (!isCurrent()) return null
         val saved = store.saveIfCurrent(snapshot, fresh) ?: return null
@@ -1408,7 +1429,15 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
         Thread {
             try {
-                val result = DoorBle.openDoor(this, snapshot) { message ->
+                val result = DoorBle.openDoor(
+                    context = this,
+                    snapshot = snapshot,
+                    onStaleCredential = { staleCode ->
+                        val refreshed = refreshStaleCredential(snapshot, staleCode) { true }
+                            ?: throw DoorApiException(rawText("本地凭证已变化，请重试"))
+                        refreshed.credentialHex
+                    }
+                ) { message ->
                     attempt.postUi {
                         setBle(getString(R.string.st_ble), message, DoorStatusKind.Busy)
                     }
@@ -1420,9 +1449,18 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     if (saved != null) {
                         hasCredential = true
                     }
-                    val noteSuffix = result.note?.let { getString(R.string.dt_nop, it) }.orEmpty()
+                    val staleError = result.staleRefreshError
+                    val staleNote = staleError?.let {
+                        getString(R.string.dt_nop, staleRefreshErrorText(it))
+                    }.orEmpty()
+                    val noteSuffix = result.note?.let { getString(R.string.dt_nop, it) }.orEmpty() + staleNote
+                    val title = when {
+                        result.success && result.resultCode == 23 -> getString(R.string.st_already_open)
+                        result.success -> getString(R.string.st_ok)
+                        else -> getString(R.string.st_fail)
+                    }
                     setBle(
-                        if (result.success) getString(R.string.st_ok) else getString(R.string.st_fail),
+                        title,
                         getString(
                             R.string.sd_bler,
                             result.deviceName,
@@ -1433,6 +1471,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                         ),
                         if (result.success) DoorStatusKind.Success else DoorStatusKind.Error
                     )
+                    if (!result.success && staleError is DoorCaptchaRequiredException) {
+                        showConfigDialogWithCaptcha(snapshot.phone, snapshot.password)
+                    }
                 }
             } catch (e: Exception) {
                 attempt.postUi {
